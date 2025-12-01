@@ -8,7 +8,10 @@
   import { Separator } from "$lib/components/ui/separator";
   import { Spinner } from "$lib/components/ui/spinner";
   import ChatInput from "$lib/components/chat-input.svelte";
-  import { fakeAuth } from "$lib/config";
+  import ProgramProgress from "$lib/components/program-progress.svelte";
+  import StatusIndicator from "$lib/components/status-indicator.svelte";
+  import ProgramCelebration from "$lib/components/program-celebration.svelte";
+  import { fakeAuth, getCurrentProgram, getProgressPercentage, getNextProgram, type ProgramStatus, statusTransitionTiming, chatStreamingConfig, type Program } from "$lib/config";
   import {
     Plus,
     PanelLeft,
@@ -22,10 +25,14 @@
   import { toggleMode, mode } from "mode-watcher";
 
   // State variables
-  let messages: { role: string; content: string }[] = [];
-  let inputValue = "";
-  let isSidebarOpen = false;
-  let isStreaming = false;
+  type Message = 
+    | { role: "user" | "ai"; content: string; type?: "text" }
+    | { role: "ai"; type: "status"; steps: Array<{ id: string; label: string; status: "pending" | "active" | "completed" }> };
+  
+  let messages = $state<Message[]>([]);
+  let inputValue = $state("");
+  let isSidebarOpen = $state(false);
+  let isStreaming = $state(false);
   let chatContainer: HTMLElement;
   let inputContainer: HTMLElement;
 
@@ -33,20 +40,53 @@
   let isUserScrolling = false;
   let wasAtBottom = true;
   let lastAIMessageStart = 0;
-  let showNavigationArrow = false;
+  let showNavigationArrow = $state(false);
   let scrollTimeout: ReturnType<typeof setTimeout>;
 
-  let isLoading = true;
+  let isLoading = $state(true);
+
+  // Program state
+  let currentProgram = $state(getCurrentProgram());
+  let programStatus = $state<ProgramStatus | null>(null);
+  let statusMessageTimeout: ReturnType<typeof setTimeout> | null = null;
+  
+  // Update programStatus when currentProgram changes
+  $effect(() => {
+    programStatus = currentProgram?.status || null;
+  });
+  
+  // Check if program is complete
+  let isProgramComplete = $derived(
+    currentProgram ? getProgressPercentage(currentProgram) >= 100 : false
+  );
+
 
   // Simulate data loading and send proactive greeting
   onMount(() => {
     const timer = setTimeout(async () => {
       isLoading = false;
+      await tick(); // Ensure DOM updates
       // Stream in personalized AI greeting after loading
       await streamMessage(`Hi ${fakeAuth.user.name}! I'm here to help you with your projects.`);
     }, 2000);
     return () => clearTimeout(timer);
   });
+
+  // Simulate program status transitions
+  function simulateStatusTransition(newStatus: ProgramStatus, duration: number = 2000) {
+    if (statusMessageTimeout) clearTimeout(statusMessageTimeout);
+    
+    programStatus = newStatus;
+    
+    if (newStatus === "saving" || newStatus === "loading") {
+      statusMessageTimeout = setTimeout(() => {
+        programStatus = "complete";
+        setTimeout(() => {
+          programStatus = "idle";
+        }, 1500);
+      }, duration);
+    }
+  }
 
   const aiResponses = [
     // Short responses (1-2 sentences)
@@ -97,6 +137,12 @@
     return chatContainer.scrollTop + chatContainer.clientHeight >= chatContainer.scrollHeight - threshold;
   }
 
+  function hasContentBelowViewport() {
+    if (!chatContainer) return false;
+    // Check if there's scrollable content below the current viewport
+    return chatContainer.scrollTop + chatContainer.clientHeight < chatContainer.scrollHeight - 10;
+  }
+
   function handleScroll() {
     // Clear existing timeout
     if (scrollTimeout) clearTimeout(scrollTimeout);
@@ -106,23 +152,20 @@
 
     // Debounce scroll detection
     scrollTimeout = setTimeout(() => {
-      wasAtBottom = checkIfAtBottom();
+      const nowAtBottom = checkIfAtBottom();
+      
+      // Update wasAtBottom for auto-scroll logic
+      wasAtBottom = nowAtBottom;
 
-      // Hide navigation arrow if user scrolls back to the last message
-      if (showNavigationArrow && chatContainer) {
-        const lastAIMessage = chatContainer.querySelector('[data-message-role="ai"]:last-of-type') as HTMLElement;
-        if (lastAIMessage) {
-          const containerRect = chatContainer.getBoundingClientRect();
-          const messageRect = lastAIMessage.getBoundingClientRect();
-          const messageTop = messageRect.top - containerRect.top + chatContainer.scrollTop;
-          const viewportTop = chatContainer.scrollTop;
-          const viewportBottom = viewportTop + chatContainer.clientHeight;
-
-          // Hide arrow if last message is visible in viewport
-          if (messageTop >= viewportTop && messageTop <= viewportBottom) {
-            showNavigationArrow = false;
-          }
-        }
+      // Only show arrow when:
+      // 1. User has scrolled up (not at bottom)
+      // 2. Streaming is complete
+      // 3. There's content below the viewport
+      if (!isStreaming && !nowAtBottom && hasContentBelowViewport()) {
+        showNavigationArrow = true;
+      } else {
+        // Hide arrow if user scrolls back to bottom or if streaming
+        showNavigationArrow = false;
       }
 
       isUserScrolling = false;
@@ -169,13 +212,16 @@
     // Capture scroll position at start of AI message
     lastAIMessageStart = chatContainer?.scrollTop ?? 0;
 
-    messages = [...messages, { role: "ai", content: "" }];
+    messages = [...messages, { role: "ai", content: "", type: "text" }];
     await tick(); // Wait for DOM update
 
     let i = 0;
     const interval = setInterval(async () => {
       if (i < content.length) {
-        messages[messages.length - 1].content += content[i];
+        const lastMessage = messages[messages.length - 1];
+        if (lastMessage && 'content' in lastMessage) {
+          lastMessage.content += content[i];
+        }
         i++;
         await tick();
 
@@ -187,13 +233,49 @@
         clearInterval(interval);
         isStreaming = false;
 
-        // Show navigation arrow after streaming completes
+        // After streaming completes, check if arrow should be shown
+        // Only show if user has scrolled up and content is below viewport
         await tick(); // Ensure final DOM update
         setTimeout(() => {
-          showNavigationArrow = true;
-        }, 500); // Small delay to avoid flickering
+          if (!checkIfAtBottom() && hasContentBelowViewport()) {
+            showNavigationArrow = true;
+          }
+        }, 100); // Small delay to ensure DOM has updated
       }
-    }, 30); // Typing speed
+    }, chatStreamingConfig.characterDelay);
+  }
+
+  function handleContinueToNext(nextProgram: Program | null) {
+    if (!nextProgram) return;
+    
+    // Switch to next program (for prototype, reset progress but keep same structure)
+    currentProgram = {
+      ...nextProgram,
+      currentQuestionIndex: 0,
+      status: "idle" as ProgramStatus
+    };
+    
+    // Reset chat for new program
+    messages = [];
+    inputValue = "";
+    isStreaming = false;
+    showNavigationArrow = false;
+  }
+
+  function handleChooseAnother() {
+    // For prototype: show program selector dropdown or reset to first program
+    // For now, just reset to first program
+    currentProgram = {
+      ...getCurrentProgram()!,
+      currentQuestionIndex: 0,
+      status: "idle" as ProgramStatus
+    };
+    
+    // Reset chat
+    messages = [];
+    inputValue = "";
+    isStreaming = false;
+    showNavigationArrow = false;
   }
 
   async function sendMessage() {
@@ -210,21 +292,210 @@
       scrollToBottom();
     }
 
-    isStreaming = true;
-
-    // Simulate network delay
-    setTimeout(async () => {
-      const responseText = aiResponses[Math.floor(Math.random() * aiResponses.length)];
-      await streamMessage(responseText);
-    }, 600);
+    // Simulate saving answer if program is active
+    if (currentProgram) {
+      // Check if this is the final question
+      const willBeComplete = currentProgram.currentQuestionIndex + 1 >= currentProgram.totalQuestions;
+      
+      // Create status indicator with steps - NEW ORDER: Thinking → Saving → Loading/Completing
+      const steps = [
+        {
+          id: "thinking",
+          label: "Thinking",
+          status: "active" as const
+        },
+        {
+          id: "saving",
+          label: "Saving your answer",
+          status: "pending" as const
+        },
+        {
+          id: willBeComplete ? "completing" : "loading",
+          label: willBeComplete ? "Completing program" : "Loading next question",
+          status: "pending" as const
+        }
+      ];
+      
+      // Add status indicator to chat after initial delay
+      setTimeout(async () => {
+        messages = [...messages, { role: "ai", type: "status", steps }];
+        await tick();
+        if (wasAtBottom && !isUserScrolling) {
+          scrollToBottom();
+        }
+        
+        // Update status after thinking duration - mark thinking as completed, saving as active
+        setTimeout(async () => {
+          const updatedSteps = [
+            {
+              id: "thinking",
+              label: "Thinking",
+              status: "completed" as const
+            },
+            {
+              id: "saving",
+              label: "Saving your answer",
+              status: "active" as const
+            },
+            {
+              id: "loading",
+              label: "Loading next question",
+              status: "pending" as const
+            }
+          ];
+          
+          // Update the last message (status indicator)
+          const lastIndex = messages.length - 1;
+          if (messages[lastIndex]?.type === "status") {
+            messages[lastIndex] = { role: "ai", type: "status", steps: updatedSteps };
+          }
+          simulateStatusTransition("saving", statusTransitionTiming.savingDuration);
+          await tick();
+          if (wasAtBottom && !isUserScrolling) {
+            scrollToBottom();
+          }
+          
+          // Update status after saving duration - mark saving as completed
+          // AND UPDATE PROGRESS HERE (+1)
+          setTimeout(async () => {
+            // Update progress tracker after saving completes
+            if (currentProgram) {
+              currentProgram.currentQuestionIndex = Math.min(
+                currentProgram.currentQuestionIndex + 1,
+                currentProgram.totalQuestions
+              );
+            }
+            
+            // Check if this was the final question
+            const isFinalQuestion = currentProgram && 
+              currentProgram.currentQuestionIndex >= currentProgram.totalQuestions;
+            
+            if (isFinalQuestion) {
+              // Show "Completing program" step instead of loading next question
+              const completingSteps = [
+                {
+                  id: "thinking",
+                  label: "Thinking",
+                  status: "completed" as const
+                },
+                {
+                  id: "saving",
+                  label: "Saving your answer",
+                  status: "completed" as const
+                },
+                {
+                  id: "completing",
+                  label: "Completing program",
+                  status: "active" as const
+                }
+              ];
+              
+              // Update the last message (status indicator)
+              const statusIndex = messages.length - 1;
+              if (messages[statusIndex]?.type === "status") {
+                messages[statusIndex] = { role: "ai", type: "status", steps: completingSteps };
+              }
+              await tick();
+              if (wasAtBottom && !isUserScrolling) {
+                scrollToBottom();
+              }
+              
+              // After completing step, show celebration
+              setTimeout(async () => {
+                // Remove status indicator
+                messages = messages.filter((msg, idx) => idx !== statusIndex);
+                await tick();
+                // Celebration UI will automatically show because isProgramComplete is now true
+              }, 2000); // 2 seconds for "Completing program" step
+            } else {
+              // Normal flow: show loading next question
+              const loadingSteps = [
+                {
+                  id: "thinking",
+                  label: "Thinking",
+                  status: "completed" as const
+                },
+                {
+                  id: "saving",
+                  label: "Saving your answer",
+                  status: "completed" as const
+                },
+                {
+                  id: "loading",
+                  label: "Loading next question",
+                  status: "active" as const
+                }
+              ];
+              
+              // Update the last message (status indicator)
+              const statusIndex = messages.length - 1;
+              if (messages[statusIndex]?.type === "status") {
+                messages[statusIndex] = { role: "ai", type: "status", steps: loadingSteps };
+              }
+              simulateStatusTransition("loading", statusTransitionTiming.loadingDuration);
+              await tick();
+              if (wasAtBottom && !isUserScrolling) {
+                scrollToBottom();
+              }
+              
+              // Update status to completed after loading duration
+              setTimeout(async () => {
+                simulateStatusTransition("loading", 0);
+                
+                const completedSteps = [
+                  {
+                    id: "thinking",
+                    label: "Thinking",
+                    status: "completed" as const
+                  },
+                  {
+                    id: "saving",
+                    label: "Saving your answer",
+                    status: "completed" as const
+                  },
+                  {
+                    id: "loading",
+                    label: "Loading next question",
+                    status: "completed" as const
+                  }
+                ];
+                
+                // Update the last message (status indicator)
+                if (messages[statusIndex]?.type === "status") {
+                  messages[statusIndex] = { role: "ai", type: "status", steps: completedSteps };
+                }
+                await tick();
+                
+                // Remove status indicator after completion delay and show AI response
+                setTimeout(async () => {
+                  messages = messages.filter((msg, idx) => idx !== statusIndex);
+                  await tick();
+                  
+                  isStreaming = true;
+                  const responseText = aiResponses[Math.floor(Math.random() * aiResponses.length)];
+                  await streamMessage(responseText);
+                }, statusTransitionTiming.completionDelay);
+              }, statusTransitionTiming.loadingDuration);
+            }
+          }, statusTransitionTiming.savingDuration);
+        }, statusTransitionTiming.thinkingDuration);
+      }, statusTransitionTiming.initialDelay);
+    } else {
+      // No program active - proceed directly to AI response
+      isStreaming = true;
+      setTimeout(async () => {
+        const responseText = aiResponses[Math.floor(Math.random() * aiResponses.length)];
+        await streamMessage(responseText);
+      }, 600);
+    }
   }
 
 </script>
 
 <div class="flex h-screen flex-col text-foreground">
-	<!-- Sticky Top Bar -->
+	<!-- Sticky Top Bar (always visible) -->
 	<header
-		class="sticky top-0 z-10 flex items-center justify-between border-b bg-background/95 px-4 py-3 backdrop-blur supports-[backdrop-filter]:bg-background/60"
+		class="sticky top-0 z-20 flex items-center justify-between border-b bg-background/95 px-4 py-3 backdrop-blur supports-[backdrop-filter]:bg-background/60"
 	>
 		<div class="flex items-center gap-2">
 			<Sheet.Root bind:open={isSidebarOpen}>
@@ -311,7 +582,19 @@
 		</div>
 	</header>
 
-	<!-- Chat Area -->
+	{#if isProgramComplete && currentProgram}
+		<!-- Celebration UI -->
+		<ProgramCelebration
+			program={currentProgram}
+			onContinue={handleContinueToNext}
+			onChooseAnother={handleChooseAnother}
+		/>
+	{:else}
+		<!-- Normal Chat UI -->
+		<!-- Program Progress Bar -->
+		<ProgramProgress program={currentProgram} />
+
+		<!-- Chat Area -->
 	<div
 		class="flex-1 overflow-y-auto p-4 sm:p-6 pb-32"
 		bind:this={chatContainer}
@@ -339,58 +622,72 @@
 			{/if}
 
 			{#each messages as message, index}
-				<div
-					class={message.role === 'user' ? 'flex justify-end gap-3' : 'flex justify-start gap-3'}
-					data-message-role={message.role}
-					data-message-index={index}
-				>
-					{#if message.role === 'ai'}
-						<Avatar.Root class="size-8 shrink-0">
-							<Avatar.Image src="/ai-avatar.png" alt="AI Coach" />
-							<Avatar.Fallback class="bg-primary text-primary-foreground text-xs font-semibold">AI</Avatar.Fallback>
-						</Avatar.Root>
-					{/if}
-
+				{#if message.type === "status"}
+					<!-- Status Indicator Component (centered, Perplexity-style) -->
+					<StatusIndicator steps={message.steps} />
+				{:else}
+					<!-- Regular Text Messages -->
 					<div
-						class={`max-w-[80%] rounded-2xl px-5 py-3 ${
-							message.role === 'user'
-								? 'bg-primary text-primary-foreground'
-								: 'bg-muted text-foreground'
-						}`}
+						class={message.role === 'user' ? 'flex justify-end gap-3' : 'flex justify-start gap-3'}
+						data-message-role={message.role}
+						data-message-index={index}
 					>
-						<p class="leading-relaxed">{message.content}</p>
-					</div>
+						{#if message.role === 'ai'}
+							<Avatar.Root class="size-8 shrink-0">
+								<Avatar.Image src="/ai-avatar.png" alt="AI Coach" />
+								<Avatar.Fallback class="bg-primary text-primary-foreground text-xs font-semibold">AI</Avatar.Fallback>
+							</Avatar.Root>
+						{/if}
 
-					{#if message.role === 'user'}
-						<Avatar.Root class="size-8 shrink-0">
-							<Avatar.Image src={fakeAuth.user.avatar} alt={fakeAuth.user.name} />
-							<Avatar.Fallback class="bg-primary text-primary-foreground text-xs font-semibold">
-								{fakeAuth.user.name.split(' ').map(n => n[0]).join('').toUpperCase()}
-							</Avatar.Fallback>
-						</Avatar.Root>
-					{/if}
-				</div>
+						<div
+							class={`max-w-[80%] rounded-2xl px-5 py-3 ${
+								message.role === 'user'
+									? 'bg-primary text-primary-foreground'
+									: 'bg-muted text-foreground'
+							}`}
+						>
+							<p class="leading-relaxed">{message.content}</p>
+						</div>
+
+						{#if message.role === 'user'}
+							<Avatar.Root class="size-8 shrink-0">
+								<Avatar.Image src={fakeAuth.user.avatar} alt={fakeAuth.user.name} />
+								<Avatar.Fallback class="bg-primary text-primary-foreground text-xs font-semibold">
+									{fakeAuth.user.name.split(' ').map(n => n[0]).join('').toUpperCase()}
+								</Avatar.Fallback>
+							</Avatar.Root>
+						{/if}
+					</div>
+				{/if}
 			{/each}
 		</div>
 	</div>
 
-	<!-- Input Area -->
-	<div class="sticky bottom-0 z-10 px-4 sm:px-6 py-0" style="background-color: rgba(255, 255, 0, 0.3) !important;" bind:this={inputContainer}>
-		<div class="mx-auto max-w-3xl" style="background-color: transparent !important;">
-		{#if showNavigationArrow}
-			<div class="absolute -top-12 left-1/2 transform -translate-x-1/2 z-20">
-				<Button
-					variant="secondary"
-					size="sm"
-					class="rounded-full shadow-lg border border-border/50 bg-background/95 backdrop-blur-sm hover:bg-background transition-all duration-200"
-					onclick={scrollToLastMessage}
-					title="Scroll to latest response"
-				>
-					<ChevronDown class="h-4 w-4" />
-				</Button>
+		<!-- Input Area (hidden when program is complete) -->
+		{#if !isProgramComplete}
+			<div class="sticky bottom-0 z-10 px-4 sm:px-6 py-0" style="background-color: rgba(255, 255, 0, 0.3) !important;" bind:this={inputContainer}>
+				<div class="mx-auto max-w-3xl" style="background-color: transparent !important;">
+				{#if showNavigationArrow}
+					<div class="absolute -top-12 left-1/2 transform -translate-x-1/2 z-20">
+						<Button
+							variant="secondary"
+							size="sm"
+							class="rounded-full shadow-lg border border-border/50 bg-background/95 backdrop-blur-sm hover:bg-background transition-all duration-200"
+							onclick={scrollToLastMessage}
+							title="Scroll to latest response"
+						>
+							<ChevronDown class="h-4 w-4" />
+						</Button>
+					</div>
+				{/if}
+				<ChatInput 
+					bind:value={inputValue} 
+					onSend={sendMessage} 
+					disabled={isStreaming}
+					progressPercentage={currentProgram ? getProgressPercentage(currentProgram) : 0}
+				/>
+				</div>
 			</div>
 		{/if}
-		<ChatInput bind:value={inputValue} onSend={sendMessage} disabled={isStreaming} />
-		</div>
-	</div>
+	{/if}
 </div>

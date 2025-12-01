@@ -1,6 +1,7 @@
 <script lang="ts">
 	import * as InputGroup from "$lib/components/ui/input-group";
 	import * as DropdownMenu from "$lib/components/ui/dropdown-menu";
+	import { Badge } from "$lib/components/ui/badge";
 	import { Globe, ArrowUp, ChevronDown } from "lucide-svelte";
 
 	type Props = {
@@ -8,13 +9,15 @@
 		onSend?: () => void;
 		disabled?: boolean;
 		placeholder?: string;
+		progressPercentage?: number;
 	};
 
 	let {
 		value = $bindable(""),
 		onSend,
 		disabled = false,
-		placeholder = "Ask, search, or make anything..."
+		placeholder = "Ask, search, or make anything...",
+		progressPercentage = 0
 	}: Props = $props();
 
 	type Language = "Dutch" | "Hindi" | "English";
@@ -77,15 +80,11 @@
 <InputGroup.Root 
 	class="rounded-xl border shadow-sm border-border/50 bg-background"
 >
-			<!-- Top section: @ Add context button -->
+			<!-- Top section: Progress percentage (always shown) -->
 			<InputGroup.Addon align="block-start" class="px-3 py-2">
-				<InputGroup.Button
-					variant="ghost"
-					size="sm"
-					class="h-7 rounded-full border border-border px-3 text-xs text-muted-foreground hover:text-foreground"
-				>
-					@ Add context
-				</InputGroup.Button>
+				<Badge variant="outline" class="h-7 px-3 text-xs border-border">
+					{progressPercentage}% complete
+				</Badge>
 			</InputGroup.Addon>
 
 			<!-- Main textarea -->

@@ -1,0 +1,6 @@
+---
+alwaysApply: true
+---
+
+Every component must use shadcn-svelte components and their best practices.
+Always use context7 to look-up if you are not sure
